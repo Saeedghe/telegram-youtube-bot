@@ -1,16 +1,13 @@
 import os
 import yt_dlp
 import asyncio
+import time
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 
-BOT_TOKEN = "7981233131:AAHmu4mnPNsBDbqCgwSl_k2z5u6r_-HStoo"
-
+BOT_TOKEN = os.getenv("BOT_TOKEN")
 user_data = {}
 
-# ----------------------------
-# STEP 1: receive link
-# ----------------------------
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     url = update.message.text
     user_id = update.effective_user.id
@@ -34,59 +31,60 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup=InlineKeyboardMarkup(keyboard)
     )
 
-# ----------------------------
-# STEP 2: download progress
-# ----------------------------
-async def download_with_progress(url, format_code, message, context):
-
-    progress_msg = await message.edit_text("Starting download... 0%")
-
-    def hook(d):
-        if d["status"] == "downloading":
-            percent = d.get("_percent_str", "0%").strip()
-            asyncio.run_coroutine_threadsafe(
-                progress_msg.edit_text(f"Downloading...\n{percent}"),
-                context.application.loop
-            )
-
-    ydl_opts = {
-        "format": f"best[height<={format_code}]",
-        "outtmpl": "video.%(ext)s",
-        "progress_hooks": [hook],
-        "quiet": True
-    }
-
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
-
-    return progress_msg
-
-# ----------------------------
-# STEP 3: button click
-# ----------------------------
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
     user_id = query.from_user.id
     url = user_data.get(user_id)
-
-    if not url:
-        await query.edit_message_text("Send the link again.")
-        return
-
     quality = query.data
 
-    msg = await query.edit_message_text("Preparing download...")
+    if not url:
+        await query.edit_message_text("Session expired. Send the link again.")
+        return
+
+    msg = await query.edit_message_text("Starting download...")
+    loop = asyncio.get_running_loop()
+    last_edit_time = 0
+
+    # Sync wrapper for the download hook
+    def hook(d):
+        nonlocal last_edit_time
+        if d["status"] == "downloading":
+            current_time = time.time()
+            # Throttle Telegram message edits to every 3 seconds to avoid FloodWait
+            if current_time - last_edit_time > 3:
+                percent = d.get("_percent_str", "0%").strip()
+                # Safely schedule the async edit
+                asyncio.run_coroutine_threadsafe(
+                    msg.edit_text(f"Downloading... {percent}"),
+                    loop
+                )
+                last_edit_time = current_time
+
+    # Unique filename to prevent multi-user clashes
+    out_template = f"{user_id}_video.%(ext)s"
+
+    ydl_opts = {
+        "format": f"best[height<={quality}]",
+        "outtmpl": out_template,
+        "progress_hooks": [hook],
+        "quiet": True
+    }
 
     try:
-        await download_with_progress(url, quality, msg, context)
+        # Run the blocking yt-dlp function in a separate thread
+        def run_download():
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
 
-        await msg.edit_text("Uploading...")
+        await asyncio.to_thread(run_download)
 
-        # find downloaded file
+        await msg.edit_text("Uploading to Telegram...")
+
+        # Find and upload the specific user's file
         for file in os.listdir():
-            if file.startswith("video"):
+            if file.startswith(f"{user_id}_video"):
                 with open(file, "rb") as f:
                     await context.bot.send_video(chat_id=user_id, video=f)
                 os.remove(file)
@@ -96,12 +94,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await msg.edit_text(f"Error: {e}")
 
-# ----------------------------
-# START BOT
-# ----------------------------
 app = ApplicationBuilder().token(BOT_TOKEN).build()
 
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 app.add_handler(CallbackQueryHandler(button_handler))
 
-app.run_polling()
+if __name__ == "__main__":
+    app.run_polling()
