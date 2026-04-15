@@ -2,6 +2,8 @@ import os
 import yt_dlp
 import asyncio
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ApplicationBuilder, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 
@@ -86,7 +88,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for file in os.listdir():
             if file.startswith(f"{user_id}_video"):
                 with open(file, "rb") as f:
-                    await context.bot.send_video(chat_id=user_id, video=f)
+                    # Increase read timeout for larger video files
+                    await context.bot.send_video(chat_id=user_id, video=f, read_timeout=120, write_timeout=120)
                 os.remove(file)
 
         await msg.edit_text("Done ✅")
@@ -94,10 +97,29 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         await msg.edit_text(f"Error: {e}")
 
+# --- Render Dummy Web Server Setup ---
+class DummyHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-type', 'text/plain')
+        self.end_headers()
+        self.wfile.write(b"Bot is alive!")
+
+def run_dummy_server():
+    # Render assigns a port dynamically via the PORT environment variable
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(('0.0.0.0', port), DummyHandler)
+    server.serve_forever()
+# -------------------------------------
+
 app = ApplicationBuilder().token(BOT_TOKEN).build()
 
 app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 app.add_handler(CallbackQueryHandler(button_handler))
 
 if __name__ == "__main__":
+    # 1. Start the dummy web server in a background thread for Render
+    threading.Thread(target=run_dummy_server, daemon=True).start()
+    
+    # 2. Start the Telegram bot polling
     app.run_polling()
